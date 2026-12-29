@@ -11,6 +11,9 @@ import gc
 import yaml
 import asyncio
 import os
+import importlib.util
+import numpy as np
+from scipy.spatial.transform import Rotation
 # Importing Lock in order to have a multithread safe Pegasus singleton that manages the entire Pegasus extension
 from threading import Lock
 
@@ -56,6 +59,9 @@ class PegasusInterface:
         # Get a handle to the vehicle manager instance which will manage which vehicles are spawned in the world
         # to be controlled and simulated
         self._vehicle_manager = VehicleManager()
+
+        # Where vehicles start in the loaded world: x, y and z of the ground (m), and its rise per metre east and north
+        self._spawn_point = (0.0, 0.0, 0.0, (0.0, 0.0))
 
         # Initialize the world with the default simulation settings
         self._world_settings = DEFAULT_WORLD_SETTINGS
@@ -214,6 +220,25 @@ class PegasusInterface:
 
         return self.generate_quadrotor_config_from_dict(data)
 
+    def remove_vehicles(self):
+        """
+        Method that when invoked will remove all the vehicles from the scene, keeping the simulation environment.
+        """
+
+        # Stop the physics simulation first, which stops the vehicles' backends (and the PX4 processes they started)
+        app_utils.stop()
+
+        # Remove the vehicles' primitives from the stage, and the vehicles themselves
+        stage = omni.usd.get_context().get_stage()
+        for stage_prefix in list(self._vehicle_manager.vehicles.keys()):
+            if stage.GetPrimAtPath(stage_prefix).IsValid():
+                stage.RemovePrim(stage_prefix)
+        self._vehicle_manager.remove_all_vehicles()
+
+        # Call python's garbage collection
+        gc.collect()
+        carb.log_info("The vehicles have been removed from the scene")
+
     def clear_scene(self):
         """
         Method that when invoked will clear all vehicles and the simulation environment, leaving only an empty world with a physics environment.
@@ -250,7 +275,7 @@ class PegasusInterface:
 
         # Load the USD asset that will be used for the environment
         try:
-            self.load_asset(usd_path, "/World/layout")
+            self.load_world(usd_path)
         except Exception as e:
             carb.log_warn("Could not load the desired environment: " + str(e))
 
@@ -266,6 +291,151 @@ class PegasusInterface:
             force_clear (bool): Whether to perform a clear before loading the asset. Defaults to False.
         """
         asyncio.ensure_future(self.load_environment_async(usd_path, force_clear))
+
+    def load_world(self, usd_path: str, stage_prefix: str = "/World/layout"):
+        """Method that loads a world (specified in the usd_path) into the current stage. If the world's scene carries
+        latitude, longitude and altitude custom data, they become the global coordinates of the simulation's origin.
+        If the world's folder holds a spawn.yaml, it gives where vehicles start (see spawn_pose):
+
+            >>> x: 12.5               # m east of the world's origin
+            >>> y: -30.0              # m north
+            >>> z: 1.25               # height of the ground there, m
+            >>> slope: [0.05, -0.02]  # optional: rise of the ground per metre east and north
+
+        Args:
+            usd_path (str): The path where the USD file describing the world is located.
+            stage_prefix (str): Where in the stage to load the world. Defaults to /World/layout.
+        """
+        self.load_asset(usd_path, stage_prefix)
+
+        data = omni.usd.get_context().get_stage().GetPrimAtPath(stage_prefix).GetCustomData()
+        if all(key in data for key in ("latitude", "longitude", "altitude")):
+            self.set_global_coordinates(float(data["latitude"]), float(data["longitude"]), float(data["altitude"]))
+
+        self._spawn_point = (0.0, 0.0, 0.0, (0.0, 0.0))
+        spawn_file = os.path.join(os.path.dirname(os.path.abspath(usd_path)), "spawn.yaml")
+        if os.path.isfile(spawn_file):
+            with open(spawn_file) as f:
+                spawn = yaml.safe_load(f)
+            east, north = spawn.get("slope", (0.0, 0.0))
+            self._spawn_point = (float(spawn["x"]), float(spawn["y"]), float(spawn["z"]), (float(east), float(north)))
+
+    def spawn_pose(self, offset=(0.0, 0.0, 0.0)):
+        """Method that returns where to put a vehicle so that it stands on the ground at the loaded world's spawn
+        point (its origin without a spawn.yaml), facing east and tilted with the ground's slope.
+
+        Args:
+            offset (list): The vehicle's position when it stands on level ground at the origin.
+
+        Returns:
+            (np.ndarray, np.ndarray): The vehicle's position and its orientation as a quaternion [qx, qy, qz, qw].
+        """
+        x, y, z, (east, north) = self._spawn_point
+        up = np.array([-east, -north, 1.0])
+        up /= np.linalg.norm(up)
+        rotation = Rotation.from_euler("xyz", [-np.arcsin(up[1]), np.arctan2(up[0], up[2]), 0.0])
+        return np.array([x, y, z]) + rotation.apply(offset), rotation.as_quat()
+
+    # The intensity of a dome or distant light that makes a white card as bright as a camera shows (1.0 in sky.yaml),
+    # the turn about up that puts the left edge of a sky picture in the north, and the width of the sun (in deg)
+    SKY_FULL_INTENSITY = 1140.0
+    SKY_TURN = 90.0
+    SUN_ANGLE = 0.53
+
+    def load_sky(self, sky_folder: str):
+        """Method that lights the stage with a sky: its picture as a dome light and its sun as a distant light. The
+        lights already under /World are turned off, and pictures show light as it is (no film-like tone curve).
+
+        The sky's folder holds sky.hdr, a picture of the whole sky (latitude-longitude), and sky.yaml:
+
+            >>> sky:
+            >>>   heading: 324.98              # compass direction of the left edge of sky.hdr (deg)
+            >>>   scale: 0.296                 # from sky.hdr to brightness in a camera, where 1 is the most it shows
+            >>> sun:
+            >>>   azimuth: 180.0               # deg clockwise from north
+            >>>   elevation: 28.3              # deg
+            >>>   light: [1.66, 1.60, 1.41]    # how bright it makes a white card facing it (linear RGB); all 0 if hidden
+
+        Args:
+            sky_folder (str): The folder of the sky.
+        """
+        import carb.settings
+        from pxr import Gf, Sdf, Usd, UsdGeom, UsdLux
+
+        with open(os.path.join(sky_folder, "sky.yaml")) as f:
+            data = yaml.safe_load(f)
+        sky, sun = data["sky"], data["sun"]
+
+        stage = omni.usd.get_context().get_stage()
+        carb.settings.get_settings().set("/rtx/post/tonemap/op", 1)
+        world = stage.GetPrimAtPath("/World")
+        if world.IsValid():
+            for prim in Usd.PrimRange(world):
+                if prim.IsA(UsdLux.DomeLight) or prim.IsA(UsdLux.DistantLight):
+                    prim.SetActive(False)
+
+        dome = UsdLux.DomeLight.Define(stage, "/Sky")
+        dome.CreateTextureFileAttr(Sdf.AssetPath(os.path.join(sky_folder, "sky.hdr")))
+        dome.CreateTextureFormatAttr(UsdLux.Tokens.latlong)
+        dome.CreateIntensityAttr(self.SKY_FULL_INTENSITY * float(sky["scale"]))
+        UsdGeom.Xformable(dome).AddRotateZOp().Set(self.SKY_TURN - float(sky["heading"]))
+
+        light = [float(v) for v in sun["light"]]
+        strength = max(light)
+        if strength > 0.0:
+            distant = UsdLux.DistantLight.Define(stage, "/Sun")
+            distant.CreateIntensityAttr(self.SKY_FULL_INTENSITY * strength)
+            distant.CreateColorAttr(Gf.Vec3f(*(v / strength for v in light)))
+            distant.CreateAngleAttr(self.SUN_ANGLE)
+            # Unturned, a distant light shines straight down
+            distant.AddRotateXYZOp().Set(Gf.Vec3f(90.0 - float(sun["elevation"]), 0.0, 180.0 - float(sun["azimuth"])))
+
+    def configure_vehicle_from_folder(self, usd_file: str, config, vehicle_id: int = 0) -> dict:
+        """Method that configures a vehicle from the config.py in the folder of its USD file, if there is one. Its
+        configure_vehicle(config, vehicle_id) function sets up the vehicle's MultirotorConfig (thrust curve, drag,
+        sensors, ...) and returns the settings of its PX4 backend (PX4MavlinkBackendConfig keys, such as the
+        px4_vehicle_model and the scaling of the rotors' inputs).
+
+        Args:
+            usd_file (str): The USD file of the vehicle.
+            config (MultirotorConfig): The configuration to set up.
+            vehicle_id (int): The id of the vehicle. Defaults to 0.
+
+        Returns:
+            dict: The settings of the vehicle's PX4 backend; empty if the folder has no config.py.
+        """
+        module = self._vehicle_config_module(usd_file)
+        if module is None:
+            return {}
+        if not callable(getattr(module, "configure_vehicle", None)):
+            raise RuntimeError(module.__file__ + ": no configure_vehicle(config, vehicle_id)")
+
+        return module.configure_vehicle(config, vehicle_id) or {}
+
+    def vehicle_standing_position(self, usd_file: str):
+        """Method that returns a vehicle's position when it stands on level ground at the origin: INIT_POS in the
+        config.py in the folder of its USD file, or the origin if there is none.
+
+        Args:
+            usd_file (str): The USD file of the vehicle.
+
+        Returns:
+            list: The position [x, y, z] (m).
+        """
+        module = self._vehicle_config_module(usd_file)
+        return [float(v) for v in getattr(module, "INIT_POS", (0.0, 0.0, 0.0))]
+
+    @staticmethod
+    def _vehicle_config_module(usd_file: str):
+        """The config.py in the folder of a vehicle's USD file, loaded as a module; None if there is none."""
+        folder = os.path.dirname(os.path.abspath(usd_file))
+        path = os.path.join(folder, "config.py")
+        if not os.path.isfile(path):
+            return None
+        spec = importlib.util.spec_from_file_location("pegasus_vehicle_" + os.path.basename(folder), path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
 
     def load_nvidia_environment(self, environment_asset: str = "Hospital/hospital.usd"):
         """

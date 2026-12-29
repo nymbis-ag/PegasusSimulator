@@ -12,7 +12,7 @@ import isaacsim.storage.native as nucleus
 # Extension configuration
 EXTENSION_NAME = "Pegasus Simulator"
 WINDOW_TITLE = "Pegasus Simulator"
-MENU_PATH = "Window/" + WINDOW_TITLE
+MENU_PATH = "PX4 Isaac/" + WINDOW_TITLE
 DOC_LINK = "https://docs.omniverse.nvidia.com"
 EXTENSION_OVERVIEW = "This extension shows how to incorporate drones into Isaac Sim"
 
@@ -27,12 +27,49 @@ CONFIG_FILE = ROOT + "/pegasus.simulator/config/configs.yaml"
 ASSET_PATH = ROOT + "/pegasus.simulator/pegasus/simulator/assets"
 ROBOTS_ASSETS = ASSET_PATH + "/Robots"
 
+# Folders of vehicles, worlds and skies outside the extension, named by environment variables as ':'-separated
+# lists of folders. Each vehicle is a folder <name>/ holding <name>.usd (and optionally config.py, see
+# PegasusInterface.configure_vehicle_from_folder), each world a folder <name>/ holding <name>.usd, and each sky
+# a folder <name>/ holding sky.hdr and sky.yaml (see PegasusInterface.load_sky)
+VEHICLES_PATH_VARIABLE = "PEGASUS_VEHICLES_PATH"
+WORLDS_PATH_VARIABLE = "PEGASUS_WORLDS_PATH"
+SKIES_PATH_VARIABLE = "PEGASUS_SKIES_PATH"
+
+
+def find_in_folders(variable: str, *files: str) -> dict:
+    """Finds the assets in the folders named by an environment variable.
+
+    Args:
+        variable (str): The environment variable that holds a ':'-separated list of folders.
+        files (str): The files each asset's folder must hold, where {name} stands for the folder's name.
+
+    Returns:
+        dict: The path of each asset's folder by its name, the first folder in the list winning when two have one
+        of the same name.
+    """
+    assets = {}
+    for folder in os.environ.get(variable, "").split(":"):
+        if not folder or not os.path.isdir(folder):
+            continue
+        for name in sorted(os.listdir(folder)):
+            path = os.path.join(folder, name)
+            if name not in assets and all(os.path.isfile(os.path.join(path, f.format(name=name))) for f in files):
+                assets[name] = path
+    return assets
+
+
 # Define the built in robots of the extension
 ROBOTS = {
     "Iris": ROBOTS_ASSETS + "/Iris/iris.usd",
     "Pegasus": ROBOTS_ASSETS + "/Pegasus/pegasus.usd",
     "PegasusOptimized": ROBOTS_ASSETS + "/Pegasus/pegasus_optimized.usdc"
 } #, "Flying Cube": ROBOTS_ASSETS + "/iris_cube.usda"}
+
+# Add the vehicles in the vehicles' folders to the list, before the built in ones
+ROBOTS = {
+    **{name: os.path.join(path, name + ".usd") for name, path in find_in_folders(VEHICLES_PATH_VARIABLE, "{name}.usd").items()},
+    **ROBOTS,
+}
 
 # Setup the default simulation environments path
 NVIDIA_ASSETS_PATH = str(nucleus.get_assets_root_path())
@@ -65,6 +102,10 @@ PEGASUS_ENVIRONMENTS = {
 
 SIMULATION_ENVIRONMENTS = {}
 
+# Add the worlds in the worlds' folders to the list, before the built in ones
+for name, path in find_in_folders(WORLDS_PATH_VARIABLE, "{name}.usd").items():
+    SIMULATION_ENVIRONMENTS[name] = os.path.join(path, name + ".usd")
+
 # Add the Isaac Sim assets to the list
 for asset in NVIDIA_SIMULATION_ENVIRONMENTS:
     SIMULATION_ENVIRONMENTS[asset] = (
@@ -78,6 +119,9 @@ for asset in OMNIVERSE_ENVIRONMENTS:
 # Add the Pegasus assets to the list
 for asset in PEGASUS_ENVIRONMENTS:
     SIMULATION_ENVIRONMENTS[asset] = PEGASUS_ENVIRONMENTS[asset]
+
+# The skies in the skies' folders
+SKIES = find_in_folders(SKIES_PATH_VARIABLE, "sky.hdr", "sky.yaml")
 
 BACKENDS = {
     "px4": "px4",
