@@ -105,6 +105,9 @@ class SensorMsg:
         self.sim_true_airspeed = 0.0  # Indicated air speed
         self.sim_velocity_inertial = [0.0, 0.0, 0.0]  # North-east-down [m/s]
 
+        # Distance sensor data: the latest new reading of each distance sensor, by sensor id
+        self.distance_sensors = {}
+
 
 class ThrusterControl:
     """
@@ -310,7 +313,7 @@ class PX4MavlinkBackend(Backend):
 
     def update_sensor(self, sensor_type: str, data):
         """Method that is used as callback for the vehicle for every iteration that a sensor produces new data. 
-        Only the IMU, GPS, Barometer and  Magnetometer sensor data are stored to be sent through mavlink. Every other 
+        Only the IMU, GPS, Barometer, Magnetometer and DistanceSensor data are stored to be sent through mavlink. Every other 
         sensor data that gets passed to this function is discarded.
 
         Args:
@@ -326,6 +329,8 @@ class PX4MavlinkBackend(Backend):
             self.update_bar_data(data)
         elif sensor_type == "Magnetometer":
             self.update_mag_data(data)
+        elif sensor_type == "DistanceSensor":
+            self.update_distance_sensor_data(data)
         # If the data received is not from one of the above sensors, then this backend does
         # not support that sensor and it will just ignore it
         else:
@@ -410,6 +415,16 @@ class PX4MavlinkBackend(Backend):
 
         # Signal that we have new Magnetometer data
         self._sensor_data.new_mag_data = True
+
+    def update_distance_sensor_data(self, data):
+        """Gets called by the 'update_sensor' method to update the current data of a distance sensor
+
+        Args:
+            data (dict): The data produced by a distance sensor
+        """
+
+        # Keep the latest reading of each distance sensor until it is sent
+        self._sensor_data.distance_sensors[data["sensor_id"]] = data
 
     def update_vision_data(self, data):
         """Method that 'in the future' will get called by the 'update_sensor' method to update the current Vision data
@@ -615,6 +630,9 @@ class PX4MavlinkBackend(Backend):
         # Send the GPS messages
         self.send_gps_msgs(self._current_utime)
 
+        # Send the distance sensor messages
+        self.send_distance_sensor_msgs(self._current_utime)
+
     def poll_mavlink_messages(self):
         """
         Method that is used to check if new mavlink messages were received
@@ -750,6 +768,55 @@ class PX4MavlinkBackend(Backend):
             )
         except:
             carb.log_warn("Could not send gps data through mavlink")
+
+    # The mavlink codes of a distance sensor's type and orientation
+    DISTANCE_SENSOR_TYPES = {
+        "laser": mavutil.mavlink.MAV_DISTANCE_SENSOR_LASER,
+        "ultrasound": mavutil.mavlink.MAV_DISTANCE_SENSOR_ULTRASOUND,
+        "infrared": mavutil.mavlink.MAV_DISTANCE_SENSOR_INFRARED,
+        "radar": mavutil.mavlink.MAV_DISTANCE_SENSOR_RADAR,
+    }
+    DISTANCE_SENSOR_ORIENTATIONS = {
+        "forward": mavutil.mavlink.MAV_SENSOR_ROTATION_NONE,
+        "right": mavutil.mavlink.MAV_SENSOR_ROTATION_YAW_90,
+        "backward": mavutil.mavlink.MAV_SENSOR_ROTATION_YAW_180,
+        "left": mavutil.mavlink.MAV_SENSOR_ROTATION_YAW_270,
+        "upward": mavutil.mavlink.MAV_SENSOR_ROTATION_PITCH_90,
+        "downward": mavutil.mavlink.MAV_SENSOR_ROTATION_PITCH_270,
+    }
+
+    def send_distance_sensor_msgs(self, time_usec: int):
+        """
+        Method that when invoked, will send the new readings of the simulated distance sensors through mavlink
+
+        Args:
+            time_usec (int): The total time elapsed since the simulation started
+        """
+
+        for data in self._sensor_data.distance_sensors.values():
+
+            # The variance of the readings in cm^2, as mavlink wants it (UINT8_MAX if unknown)
+            covariance = min(254, round((data["noise_stddev"] * 100.0) ** 2)) if data["noise_stddev"] > 0.0 else 255
+
+            try:
+                self._connection.mav.distance_sensor_send(
+                    (time_usec // 1000) & 0xFFFFFFFF,
+                    round(data["min_distance"] * 100),
+                    round(data["max_distance"] * 100),
+                    round(data["current_distance"] * 100),
+                    self.DISTANCE_SENSOR_TYPES[data["type"]],
+                    data["sensor_id"],
+                    self.DISTANCE_SENSOR_ORIENTATIONS[data["orientation"]],
+                    covariance,
+                    data["horizontal_fov"],
+                    data["vertical_fov"],
+                    [0.0, 0.0, 0.0, 0.0],
+                    100 if data["valid"] else 1,
+                )
+            except:
+                carb.log_warn("Could not send distance sensor data through mavlink")
+
+        self._sensor_data.distance_sensors.clear()
 
     def send_vision_msgs(self, time_usec: int):
         """

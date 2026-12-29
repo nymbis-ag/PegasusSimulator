@@ -42,6 +42,12 @@ class MultirotorConfig:
         self.thrust_curve = QuadraticThrustCurve()
         self.drag = LinearDrag([0.50, 0.30, 0.0])
 
+        # How the propellers are animated. None spins each one at a fixed speed whenever its rotor makes thrust.
+        # A number spins each one at its rotor's velocity divided by it, in the rotor's direction of rotation
+        # (Gazebo's MulticopterMotorModel calls it rotorVelocitySlowdownSim; 10 keeps the propellers visible at
+        # the rendering rate)
+        self.propeller_slowdown = None
+
         # The default sensors for a quadrotor
         self.sensors = [Barometer(), IMU(), Magnetometer(), GPS()]
 
@@ -88,6 +94,7 @@ class Multirotor(Vehicle):
         # 2. Setup the dynamics of the system - get the thrust curve of the vehicle from the configuration
         self._thrusters = config.thrust_curve
         self._drag = config.drag
+        self._propeller_slowdown = config.propeller_slowdown
 
         # Articulation handle — created lazily after simulation starts (physics tensor entity required)
         self._articulation: Articulation | None = None
@@ -179,8 +186,12 @@ class Multirotor(Vehicle):
         if dof_idx is None:
             return
 
+        # Spinning at the rotor's velocity, slowed down. The rotor direction is the sign of the rolling moment the
+        # rotor applies to the body, so the propeller itself spins the other way about the joint's axis
+        if self._propeller_slowdown:
+            velocity = -self._thrusters.velocity[rotor_number] * self._thrusters.rot_dir[rotor_number] / self._propeller_slowdown
         # Spinning when armed but not applying force
-        if 0.0 < force < 0.1:
+        elif 0.0 < force < 0.1:
             velocity = 5.0 * self._thrusters.rot_dir[rotor_number]
         # Spinning when armed and applying force
         elif 0.1 <= force:
