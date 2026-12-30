@@ -101,6 +101,15 @@ class Multirotor(Vehicle):
         # Cache DOF indices for rotor joints keyed by rotor number
         self._rotor_dof_indices: dict[int, int] = {}
 
+    @property
+    def rotor_velocities(self) -> list:
+        """The angular velocity each rotor turns at, in rad/s, from the thrust curve.
+
+        Returns:
+            list: one value per rotor
+        """
+        return list(self._thrusters.velocity)
+
     def start(self):
         """Set up the articulation handle when simulation starts."""
         self._articulation = Articulation(paths=self._stage_prefix)

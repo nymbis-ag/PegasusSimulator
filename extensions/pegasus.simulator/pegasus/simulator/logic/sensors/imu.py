@@ -39,6 +39,18 @@ class IMU(Sensor):
             >>>         "turn_on_bias_sigma": 20.0e-3 * 9.8
             >>> },
             >>>  "update_rate": 1.0}                 # Hz
+
+            An optional "vibration" entry adds rotor vibration to the readings (not to the vehicle's motion): for
+            each rotor, a tone at "harmonic" times its speed (the vehicle's rotor_velocities) on every axis, with
+            a random phase on each, so rotors at slightly different speeds beat. A tone's peak is the amplitude
+            given times (rotor speed / "reference_speed")^2. Amplitudes are each rotor's, in the body FLU frame.
+
+            >>> {"vibration": {
+            >>>        "harmonic": 2,                 # tones per revolution
+            >>>        "reference_speed": 118.5,      # rad/s
+            >>>        "gyro": [0.016, 0.104, 0.019], # rad/s, peak
+            >>>        "accel": [2.19, 1.23, 1.91],   # m/s^2, peak
+            >>>        "seed": None}}                 # optional, for repeatable phases
         """
 
         # Initialize the Super class "object" attributes
@@ -66,6 +78,24 @@ class IMU(Sensor):
         # Auxiliar variable used to compute the linear acceleration of the vehicle
         self._prev_linear_velocity = np.zeros((3,))
 
+        # Rotor vibration (none without a "vibration" entry)
+        vibration_config = config.get("vibration")
+        self._vibration = None
+        if vibration_config is not None:
+            if vibration_config.get("reference_speed", 0.0) <= 0.0:
+                raise ValueError("IMU vibration: reference_speed must be above 0")
+            self._vibration = {
+                "harmonic": float(vibration_config.get("harmonic", 2.0)),
+                "reference_speed": float(vibration_config["reference_speed"]),
+                "gyro": np.asarray(vibration_config.get("gyro", [0.0, 0.0, 0.0]), dtype=float),
+                "accel": np.asarray(vibration_config.get("accel", [0.0, 0.0, 0.0]), dtype=float),
+            }
+            self._vibration_random = np.random.default_rng(vibration_config.get("seed"))
+        # Each rotor's angle times the harmonic, and its phases on each axis; made once the rotors are known
+        self._vibration_angle = None
+        self._vibration_gyro_phase = None
+        self._vibration_accel_phase = None
+
         # Save the current state measured by the IMU
         self._state = {
             "orientation": np.array([1.0, 0.0, 0.0, 0.0]),
@@ -79,6 +109,25 @@ class IMU(Sensor):
         (dict) The 'state' of the sensor, i.e. the data produced by the sensor at any given point in time
         """
         return self._state
+
+    def _rotor_vibration(self, dt: float):
+        """Advance each rotor's tone by dt at its present speed, and return the gyroscope (rad/s) and accelerometer
+        (m/s^2) vibration now, in the body FLU frame.
+        """
+        vehicle = getattr(self, "_vehicle", None)
+        speeds = np.abs(np.asarray(vehicle.rotor_velocities if vehicle is not None else [], dtype=float))
+        if self._vibration_angle is None or len(self._vibration_angle) != len(speeds):
+            rotors = len(speeds)
+            self._vibration_angle = self._vibration_random.uniform(0.0, 2.0 * np.pi, rotors)
+            self._vibration_gyro_phase = self._vibration_random.uniform(0.0, 2.0 * np.pi, (rotors, 3))
+            self._vibration_accel_phase = self._vibration_random.uniform(0.0, 2.0 * np.pi, (rotors, 3))
+        v = self._vibration
+        self._vibration_angle = (self._vibration_angle + v["harmonic"] * speeds * dt) % (2.0 * np.pi)
+        scale = (speeds / v["reference_speed"]) ** 2
+        angle = self._vibration_angle[:, None]
+        gyroscope = (scale[:, None] * v["gyro"] * np.sin(angle + self._vibration_gyro_phase)).sum(axis=0)
+        accelerometer = (scale[:, None] * v["accel"] * np.sin(angle + self._vibration_accel_phase)).sum(axis=0)
+        return gyroscope, accelerometer
 
     @Sensor.update_at_rate
     def update(self, state: State, dt: float):
@@ -146,6 +195,12 @@ class IMU(Sensor):
             linear_acceleration[i] = (
                 linear_acceleration[i] + sigma_a_d * np.random.randn()
             ) #+ self._accelerometer_bias[i]
+
+        # Add the rotors' vibration
+        if self._vibration is not None:
+            gyroscope_vibration, accelerometer_vibration = self._rotor_vibration(dt)
+            angular_velocity = angular_velocity + gyroscope_vibration
+            linear_acceleration = linear_acceleration + accelerometer_vibration
 
         # TODO - Add small "noisy" to the attitude
 

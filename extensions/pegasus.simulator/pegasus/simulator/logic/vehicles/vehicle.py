@@ -216,6 +216,15 @@ class Vehicle:
         """
         return self._vehicle_name
 
+    @property
+    def rotor_velocities(self) -> list:
+        """The angular velocity of each of the vehicle's rotors, in rad/s; none for a vehicle without rotors.
+
+        Returns:
+            list: one value per rotor
+        """
+        return []
+
     """
     Operations
     """
