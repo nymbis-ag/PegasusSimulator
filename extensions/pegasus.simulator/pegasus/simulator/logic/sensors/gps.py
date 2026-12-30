@@ -29,15 +29,20 @@ class GPS(Sensor):
             >>>  "eph": 1.0,
             >>>  "epv": 1.0,
             >>>  "sattelites_visible": 10,
-            >>>  "gps_xy_random_walk": 2.0,         # (m/s) / sqrt(hz)
-            >>>  "gps_z_random_walk": 4.0,          # (m/s) / sqrt(hz)
+            >>>  "gps_xy_bias_stddev": 0.0,         # (m), north and east each
+            >>>  "gps_z_bias_stddev": 0.0,          # (m)
+            >>>  "gps_xy_bias_correlation_time": 60.0,  # s
+            >>>  "gps_z_bias_correlation_time": 60.0,   # s
             >>>  "gps_xy_noise_density": 2.0e-4,    # (m) / sqrt(hz)
             >>>  "gps_z_noise_density": 4.0e-4,     # (m) / sqrt(hz)
             >>>  "gps_vxy_noise_density": 0.2,      # (m/s) / sqrt(hz)
             >>>  "gps_vz_noise_density": 0.4,       # (m/s) / sqrt(hz)
-            >>>  "gps_correlation_time": 60,        # s
             >>>  "update_rate": 1.0                 # Hz
             >>> }
+
+            The position wanders by a bias on each axis: a first-order Gauss-Markov process (a random walk that drifts
+            back towards 0) with a standard deviation and a correlation time, starting at 0. A standard deviation of 0
+            (the default) gives none. Over a time t the bias changes by about stddev * sqrt(2 * (1 - exp(-t / tau))).
         """
 
         # Initialize the Super class "object" attributes
@@ -49,10 +54,15 @@ class GPS(Sensor):
         self._epv = config.get("epv", 1.0)
         self._sattelites_visible = config.get("sattelites_visible", 10)
 
-        # Parameters for GPS random walk
-        self._random_walk_gps = np.array([0.0, 0.0, 0.0])
-        self._gps_xy_random_walk = config.get("gps_xy_random_walk", 2.0)  # (m/s) / sqrt(hz)
-        self._gps_z_random_walk = config.get("gps_z_random_walk", 4.0)  # (m/s) / sqrt(hz)
+        # Parameters for the GPS bias: its standard deviation and correlation time on each axis (ENU)
+        xy_stddev = config.get("gps_xy_bias_stddev", 0.0)  # (m)
+        z_stddev = config.get("gps_z_bias_stddev", 0.0)  # (m)
+        self._gps_bias_stddev = np.array([xy_stddev, xy_stddev, z_stddev])
+        xy_tau = config.get("gps_xy_bias_correlation_time", 60.0)  # (s)
+        z_tau = config.get("gps_z_bias_correlation_time", 60.0)  # (s)
+        self._gps_bias_correlation_time = np.array([xy_tau, xy_tau, z_tau])
+        if np.any(self._gps_bias_correlation_time <= 0.0):
+            raise ValueError("GPS bias correlation times must be above 0")
 
         # Parameters for the position noise
         self._noise_gps_pos = np.array([0.0, 0.0, 0.0])
@@ -64,9 +74,8 @@ class GPS(Sensor):
         self._gps_vxy_noise_density = config.get("gps_vxy_noise_density", 0.2)  # (m/s) / sqrt(hz)
         self._gps_vz_noise_density = config.get("gps_vz_noise_density", 0.4)  # (m/s) / sqrt(hz)
 
-        # Parameters for the GPS bias
+        # The GPS bias now
         self._gps_bias = np.array([0.0, 0.0, 0.0])
-        self._gps_correlation_time = config.get("gps_correlation_time", 60)
 
         # Save the current state measured by the GPS (and initialize at the origin)
         self._state = {
@@ -113,10 +122,6 @@ class GPS(Sensor):
         """
 
         # Update noise parameters
-        self._random_walk_gps[0] = self._gps_xy_random_walk * np.sqrt(dt) * np.random.randn()
-        self._random_walk_gps[1] = self._gps_xy_random_walk * np.sqrt(dt) * np.random.randn()
-        self._random_walk_gps[2] = self._gps_z_random_walk * np.sqrt(dt) * np.random.randn()
-
         self._noise_gps_pos[0] = self._gps_xy_noise_density * np.sqrt(dt) * np.random.randn()
         self._noise_gps_pos[1] = self._gps_xy_noise_density * np.sqrt(dt) * np.random.randn()
         self._noise_gps_pos[2] = self._gps_z_noise_density * np.sqrt(dt) * np.random.randn()
@@ -125,16 +130,9 @@ class GPS(Sensor):
         self._noise_gps_vel[1] = self._gps_vxy_noise_density * np.sqrt(dt) * np.random.randn()
         self._noise_gps_vel[2] = self._gps_vz_noise_density * np.sqrt(dt) * np.random.randn()
 
-        # Perform GPS bias integration (using euler integration -> to be improved)
-        self._gps_bias[0] = (
-            self._gps_bias[0] + self._random_walk_gps[0] * dt - self._gps_bias[0] / self._gps_correlation_time
-        )
-        self._gps_bias[1] = (
-            self._gps_bias[1] + self._random_walk_gps[1] * dt - self._gps_bias[1] / self._gps_correlation_time
-        )
-        self._gps_bias[2] = (
-            self._gps_bias[2] + self._random_walk_gps[2] * dt - self._gps_bias[2] / self._gps_correlation_time
-        )
+        # Advance the GPS bias by dt: it decays towards 0 and gains a random step that keeps its standard deviation
+        phi = np.exp(-dt / self._gps_bias_correlation_time)
+        self._gps_bias = phi * self._gps_bias + self._gps_bias_stddev * np.sqrt(1.0 - phi * phi) * np.random.randn(3)
 
         # reproject position with noise into geographic coordinates
         pos_with_noise: np.ndarray = state.position + self._noise_gps_pos + self._gps_bias
