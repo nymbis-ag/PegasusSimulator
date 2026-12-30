@@ -76,6 +76,8 @@ class GPS(Sensor):
 
         # The GPS bias now
         self._gps_bias = np.array([0.0, 0.0, 0.0])
+        # An error set from outside (set_error), added in place of the bias; None for none
+        self._error = None
 
         # Save the current state measured by the GPS (and initialize at the origin)
         self._state = {
@@ -98,6 +100,12 @@ class GPS(Sensor):
             "longitude_gt": np.radians(self._origin_lon),
             "altitude_gt": self._origin_alt,
         }
+
+    def set_error(self, east=None, north=0.0, up=0.0):
+        """Add an error given from outside (m, east, north and up), e.g. a real flight's own GPS error to replay it,
+        in place of the random bias, from the next update on; set_error() (east None) goes back to the bias.
+        """
+        self._error = None if east is None else np.array([east, north, up], dtype=float)
 
     @property
     def state(self):
@@ -135,7 +143,8 @@ class GPS(Sensor):
         self._gps_bias = phi * self._gps_bias + self._gps_bias_stddev * np.sqrt(1.0 - phi * phi) * np.random.randn(3)
 
         # reproject position with noise into geographic coordinates
-        pos_with_noise: np.ndarray = state.position + self._noise_gps_pos + self._gps_bias
+        bias = self._gps_bias if self._error is None else self._error
+        pos_with_noise: np.ndarray = state.position + self._noise_gps_pos + bias
         latitude, longitude = reprojection(pos_with_noise, np.radians(self._origin_lat), np.radians(self._origin_lon))
 
         # Compute the values of the latitude and longitude without noise (for groundtruth measurements)
@@ -164,7 +173,7 @@ class GPS(Sensor):
         self._state = {
             "latitude": np.degrees(latitude),
             "longitude": np.degrees(longitude),
-            "altitude": state.position[2] + self._origin_alt - self._noise_gps_pos[2] + self._gps_bias[2],
+            "altitude": state.position[2] + self._origin_alt - self._noise_gps_pos[2] + bias[2],
             "eph": 1.0,
             "epv": 1.0,
             "speed": speed,
