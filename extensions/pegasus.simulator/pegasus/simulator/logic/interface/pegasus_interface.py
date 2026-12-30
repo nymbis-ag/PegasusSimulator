@@ -61,7 +61,7 @@ class PegasusInterface:
         self._vehicle_manager = VehicleManager()
 
         # Where vehicles start in the loaded world: x, y and z of the ground (m), and its rise per metre east and north
-        self._spawn_point = (0.0, 0.0, 0.0, (0.0, 0.0))
+        self._spawn_point = (0.0, 0.0, 0.0, (0.0, 0.0), 90.0)
 
         # Initialize the world with the default simulation settings
         self._world_settings = DEFAULT_WORLD_SETTINGS
@@ -301,6 +301,7 @@ class PegasusInterface:
             >>> y: -30.0              # m north
             >>> z: 1.25               # height of the ground there, m
             >>> slope: [0.05, -0.02]  # optional: rise of the ground per metre east and north
+            >>> heading: 90           # optional: which way vehicles face, degrees clockwise from north
 
         Args:
             usd_path (str): The path where the USD file describing the world is located.
@@ -312,17 +313,19 @@ class PegasusInterface:
         if all(key in data for key in ("latitude", "longitude", "altitude")):
             self.set_global_coordinates(float(data["latitude"]), float(data["longitude"]), float(data["altitude"]))
 
-        self._spawn_point = (0.0, 0.0, 0.0, (0.0, 0.0))
+        self._spawn_point = (0.0, 0.0, 0.0, (0.0, 0.0), 90.0)
         spawn_file = os.path.join(os.path.dirname(os.path.abspath(usd_path)), "spawn.yaml")
         if os.path.isfile(spawn_file):
             with open(spawn_file) as f:
                 spawn = yaml.safe_load(f)
             east, north = spawn.get("slope", (0.0, 0.0))
-            self._spawn_point = (float(spawn["x"]), float(spawn["y"]), float(spawn["z"]), (float(east), float(north)))
+            self._spawn_point = (float(spawn["x"]), float(spawn["y"]), float(spawn["z"]), (float(east), float(north)),
+                float(spawn.get("heading", 90.0)))
 
     def spawn_pose(self, offset=(0.0, 0.0, 0.0)):
         """Method that returns where to put a vehicle so that it stands on the ground at the loaded world's spawn
-        point (its origin without a spawn.yaml), facing east and tilted with the ground's slope.
+        point (its origin without a spawn.yaml), facing its heading (east without one), with its nose along that heading
+        on the ground's slope.
 
         Args:
             offset (list): The vehicle's position when it stands on level ground at the origin.
@@ -330,10 +333,13 @@ class PegasusInterface:
         Returns:
             (np.ndarray, np.ndarray): The vehicle's position and its orientation as a quaternion [qx, qy, qz, qw].
         """
-        x, y, z, (east, north) = self._spawn_point
+        x, y, z, (east, north), heading = self._spawn_point
         up = np.array([-east, -north, 1.0])
         up /= np.linalg.norm(up)
-        rotation = Rotation.from_euler("xyz", [-np.arcsin(up[1]), np.arctan2(up[0], up[2]), 0.0])
+        h = np.radians(heading)
+        nose = np.array([np.sin(h), np.cos(h), east * np.sin(h) + north * np.cos(h)])
+        nose /= np.linalg.norm(nose)
+        rotation = Rotation.from_matrix(np.column_stack([nose, np.cross(up, nose), up]))
         return np.array([x, y, z]) + rotation.apply(offset), rotation.as_quat()
 
     # The intensity of a dome or distant light that makes a white card as bright as a camera shows (1.0 in sky.yaml),
