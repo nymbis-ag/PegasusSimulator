@@ -97,6 +97,9 @@ class Vehicle:
 
         # Body rigid prim — created lazily after simulation starts
         self._body_rigid_prim: RigidPrim | None = None
+        # Rigid prims of the other parts forces are applied to (e.g. rotors), by
+        # sub-path: made once per run, since making one costs ms each physics step
+        self._part_rigid_prims: dict[str, RigidPrim] = {}
 
         # Add the current vehicle to the vehicle manager, so that it knows
         # that a vehicle was instantiated
@@ -244,8 +247,9 @@ class Vehicle:
         if self._sim_running:
             self._sim_running = False
 
-            # Release the rigid prim wrapper so it can be re-created fresh on next play
+            # Release the rigid prim wrappers so they can be re-created fresh on next play
             self._body_rigid_prim = None
+            self._part_rigid_prims = {}
 
             # Stop the sensors
             for sensor in self._sensors:
@@ -261,6 +265,15 @@ class Vehicle:
 
             self.stop()
 
+    def _rigid_prim(self, body_part):
+        """The rigid prim of `body_part` (a sub-path of the vehicle), made the first time it is asked for in a run."""
+        if body_part == "/body":
+            return self._body_rigid_prim
+        rigid_prim = self._part_rigid_prims.get(body_part)
+        if rigid_prim is None or not rigid_prim.is_physics_tensor_entity_valid():
+            rigid_prim = self._part_rigid_prims[body_part] = RigidPrim(paths=self._stage_prefix + body_part)
+        return rigid_prim
+
     def apply_force(self, force, pos=[0.0, 0.0, 0.0], body_part="/body"):
         """
         Method that will apply a force on the rigidbody, on the part specified in the 'body_part' at its relative position
@@ -274,8 +287,7 @@ class Vehicle:
         if self._body_rigid_prim is None or not self._body_rigid_prim.is_physics_tensor_entity_valid():
             return
 
-        prim_path = self._stage_prefix + body_part
-        rigid_prim = RigidPrim(paths=prim_path) if body_part != "/body" else self._body_rigid_prim
+        rigid_prim = self._rigid_prim(body_part)
 
         forces = np.array([[force[0], force[1], force[2]]], dtype=np.float32)
         torques = np.zeros((1, 3), dtype=np.float32)
@@ -293,8 +305,7 @@ class Vehicle:
         if self._body_rigid_prim is None or not self._body_rigid_prim.is_physics_tensor_entity_valid():
             return
 
-        prim_path = self._stage_prefix + body_part
-        rigid_prim = RigidPrim(paths=prim_path) if body_part != "/body" else self._body_rigid_prim
+        rigid_prim = self._rigid_prim(body_part)
 
         forces = np.zeros((1, 3), dtype=np.float32)
         torques = np.array([[torque[0], torque[1], torque[2]]], dtype=np.float32)
