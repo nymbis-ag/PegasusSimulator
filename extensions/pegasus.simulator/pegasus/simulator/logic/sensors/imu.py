@@ -51,6 +51,13 @@ class IMU(Sensor):
             >>>        "gyro": [0.016, 0.104, 0.019], # rad/s, peak
             >>>        "accel": [2.19, 1.23, 1.91],   # m/s^2, peak
             >>>        "seed": None}}                 # optional, for repeatable phases
+
+            An optional "position" puts the IMU away from the body origin: a vector in the body FLU frame, in
+            metres. The accelerometer then measures the acceleration of that point, with the body's turning
+            (centripetal and angular acceleration) included, as a real IMU there would. The gyroscope is the same
+            anywhere on a rigid body. The default is the body origin.
+
+            >>> {"position": [0.272, 0.0, 0.020]}  # m, FLU
         """
 
         # Initialize the Super class "object" attributes
@@ -74,6 +81,11 @@ class IMU(Sensor):
         self._accelerometer_random_walk = accelerometer_config.get("random_walk", 0.006)
         self._accelerometer_bias_correlation_time = accelerometer_config.get("bias_correlation_time", 300.0)
         self._accelerometer_turn_on_bias_sigma = accelerometer_config.get("turn_on_bias_sigma", 0.196)
+
+        # Where the IMU is on the body (FLU, m)
+        self._position = np.asarray(config.get("position", [0.0, 0.0, 0.0]), dtype=float)
+        if self._position.shape != (3,):
+            raise ValueError("IMU position: give 3 numbers, forward, left and up in metres")
 
         # Auxiliar variable used to compute the linear acceleration of the vehicle
         self._prev_linear_velocity = np.zeros((3,))
@@ -179,12 +191,19 @@ class IMU(Sensor):
         # Compute state-transition.
         phi_a_d: float = np.exp(-1.0 / tau_a * dt)
 
+        # The velocity of the point where the IMU is, in the inertial frame: the body's, plus its turning about
+        # the body origin
+        linear_velocity = np.asarray(state.linear_velocity, dtype=float)
+        if np.any(self._position):
+            linear_velocity = linear_velocity + Rotation.from_quat(state.attitude).apply(
+                np.cross(state.angular_velocity, self._position))
+
         # Compute the linear acceleration from diferentiating the velocity of the vehicle expressed in the inertial frame
-        linear_acceleration_inertial = (state.linear_velocity - self._prev_linear_velocity) / dt
+        linear_acceleration_inertial = (linear_velocity - self._prev_linear_velocity) / dt
         linear_acceleration_inertial = linear_acceleration_inertial - GRAVITY_VECTOR
 
         # Update the previous linear velocity for the next computation
-        self._prev_linear_velocity = state.linear_velocity
+        self._prev_linear_velocity = linear_velocity
 
         # Compute the linear acceleration of the body frame, with respect to the inertial frame, expressed in the body frame
         linear_acceleration = np.array(Rotation.from_quat(state.attitude).inv().apply(linear_acceleration_inertial))
