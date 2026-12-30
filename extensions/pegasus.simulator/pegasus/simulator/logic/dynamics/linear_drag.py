@@ -5,6 +5,7 @@
 | License: BSD-3-Clause. Copyright (c) 2023, Marcelo Jacinto. All rights reserved.
 """
 import numpy as np
+from scipy.spatial.transform import Rotation
 from pegasus.simulator.logic.dynamics.drag import Drag
 from pegasus.simulator.logic.state import State
 
@@ -32,6 +33,15 @@ class LinearDrag(Drag):
         # The drag force to apply on the vehicle's body frame
         self._drag_force = np.array([0.0, 0.0, 0.0])
 
+        # The velocity of the air (wind), in the ENU inertial frame
+        self._wind = np.array([0.0, 0.0, 0.0])
+
+    def set_wind(self, east=0.0, north=0.0, up=0.0):
+        """Set the velocity of the air (m/s, east, north and up, the way it blows): the drag then acts on the
+        vehicle's velocity relative to the air, from the next update on. 0 (the default) for still air.
+        """
+        self._wind = np.array([east, north, up], dtype=float)
+
     @property
     def drag(self):
         """The drag force to be applied on the body frame of the vehicle
@@ -55,8 +65,10 @@ class LinearDrag(Drag):
             list: A list with len==3 containing the drag force to be applied on the rigid body according to a FLU body reference
         """
 
-        # Get the velocity of the vehicle expressed in the body frame of reference
+        # Get the velocity of the vehicle relative to the air, expressed in the body frame of reference
         body_vel = state.linear_body_velocity
+        if np.any(self._wind):
+            body_vel = body_vel - Rotation.from_quat(state.attitude).inv().apply(self._wind)
 
         # Compute the component of the drag force to be applied in the body frame
         self._drag_force = -np.dot(self._drag_coefficients, body_vel)
