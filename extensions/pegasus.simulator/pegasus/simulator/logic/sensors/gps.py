@@ -26,8 +26,8 @@ class GPS(Sensor):
             The dictionary default parameters are
 
             >>> {"fix_type": 3,
-            >>>  "eph": 1.0,
-            >>>  "epv": 1.0,
+            >>>  "eph": 1.0,                       # (m), horizontal accuracy reported
+            >>>  "epv": 1.0,                       # (m), vertical accuracy reported
             >>>  "sattelites_visible": 10,
             >>>  "gps_xy_bias_stddev": 0.0,         # (m), north and east each
             >>>  "gps_z_bias_stddev": 0.0,          # (m)

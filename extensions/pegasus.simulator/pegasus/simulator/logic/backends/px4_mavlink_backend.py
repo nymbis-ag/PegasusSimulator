@@ -369,8 +369,8 @@ class PX4MavlinkBackend(Backend):
         self._sensor_data.latitude_deg = int(data["latitude"] * 10000000)
         self._sensor_data.longitude_deg = int(data["longitude"] * 10000000)
         self._sensor_data.altitude = int(data["altitude"] * 1000)
-        self._sensor_data.eph = int(data["eph"])
-        self._sensor_data.epv = int(data["epv"])
+        self._sensor_data.eph = int(round(data["eph"] * 100))  # m to cm, as HIL_GPS takes
+        self._sensor_data.epv = int(round(data["epv"] * 100))  # m to cm
         self._sensor_data.velocity = int(data["speed"] * 100)
         self._sensor_data.velocity_north = int(data["velocity_north"] * 100)
         self._sensor_data.velocity_east = int(data["velocity_east"] * 100)
