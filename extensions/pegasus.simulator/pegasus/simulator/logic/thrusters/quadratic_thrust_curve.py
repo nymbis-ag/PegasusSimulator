@@ -4,6 +4,8 @@
 | Descriptio: File that implements a quadratic thrust curve for rotors
 | License: BSD-3-Clause. Copyright (c) 2023, Marcelo Jacinto. All rights reserved.
 """
+import math
+
 import numpy as np
 from pegasus.simulator.logic.state import State
 from pegasus.simulator.logic.thrusters.thrust_curve import ThrustCurve
@@ -29,12 +31,26 @@ class QuadraticThrustCurve(ThrustCurve):
             >>>  "time_constant_up": 0.0,                                 # s
             >>>  "time_constant_down": 0.0,                               # s
             >>>  "rotor_inertia": [0.0, 0.0, 0.0, 0.0],                   # kg m^2
+            >>>  "inflow_coefficient": [0.0, 0.0, 0.0, 0.0],              # N/((rad/s) (m/s))
+            >>>  "rotor_radius": [0.1, 0.1, 0.1, 0.1],                    # m
+            >>>  "rotor_positions": None,                                 # m, FLU body frame
+            >>>  "air_density": 1.225,                                    # kg/m^3
             >>> }
 
             With time constants above 0, each rotor's velocity follows its reference through a first-order
             lag (time_constant_up when speeding up, time_constant_down when slowing down) instead of at once.
             With a rotor inertia above 0 (the moment of inertia of the rotor's spinning parts about its axis),
             the reaction torque of each rotor's change of velocity is added to the rolling moment.
+
+            With an inflow coefficient K_V above 0, each rotor's thrust also depends on the air flowing through
+            it (momentum theory): T = rotor_constant w^2 - K_V w (V_ax + v_i - v_h), where V_ax is the air's
+            velocity relative to the rotor along the body's z axis (positive as in a climb), V_h its speed across
+            it, v_h = sqrt(rotor_constant w^2 / (2 air_density pi rotor_radius^2)) the induced velocity in hover at
+            this speed, and v_i the induced velocity, solving v_i sqrt(V_h^2 + (V_ax + v_i)^2) = v_h^2. In hover in
+            still air it is the quadratic thrust; with air across the rotor or coming up through it, more; climbing,
+            less. The rolling moment scales with the thrust. The rotor's velocity is the body's plus the turning
+            body's at rotor_positions (each rotor's position from the body frame's origin, FLU; None: the
+            body's), less the wind (set_wind).
         """
 
         # Get the total number of rotors to simulate
@@ -68,6 +84,18 @@ class QuadraticThrustCurve(ThrustCurve):
         self._rotor_inertia = config.get("rotor_inertia", [0.0 for i in range(self._num_rotors)])
         assert len(self._rotor_inertia) == self._num_rotors
 
+        # The inflow model (0: thrust from the rotor velocity alone)
+        self._inflow_coefficient = config.get("inflow_coefficient", [0.0 for i in range(self._num_rotors)])
+        assert len(self._inflow_coefficient) == self._num_rotors
+        self._rotor_radius = config.get("rotor_radius", [0.1 for i in range(self._num_rotors)])
+        assert len(self._rotor_radius) == self._num_rotors
+        self._rotor_positions = config.get("rotor_positions", None)
+        assert self._rotor_positions is None or len(self._rotor_positions) == self._num_rotors
+        self._air_density = config.get("air_density", 1.225)
+
+        # The velocity of the air (wind), in the ENU inertial frame
+        self._wind = np.array([0.0, 0.0, 0.0])
+
         # The actual speed references to apply to the vehicle rotor joints
         self._input_reference = [0.0 for i in range(self._num_rotors)]
 
@@ -88,11 +116,47 @@ class QuadraticThrustCurve(ThrustCurve):
         # The target angular velocity of the rotor
         self._input_reference = input_reference
 
+    def set_wind(self, east=0.0, north=0.0, up=0.0):
+        """Set the velocity of the air (m/s, east, north and up, the way it blows), which the inflow model (an
+        inflow coefficient above 0) uses from the next update on. 0 (the default) for still air.
+        """
+        self._wind = np.array([east, north, up], dtype=float)
+
+    def _air_through(self, state: State, i: int):
+        """The air's velocity relative to rotor i along the body's z axis (positive as in a climb) and across
+        it, in m/s."""
+        v = np.asarray(state.linear_body_velocity, dtype=float)
+        if self._rotor_positions is not None:
+            v = v + np.cross(np.asarray(state.angular_velocity, dtype=float), np.asarray(self._rotor_positions[i], dtype=float))
+        if np.any(self._wind):
+            # The wind (ENU) into the body frame (FLU): R^T w, R from the attitude [qx, qy, qz, qw]
+            x, y, z, w = state.attitude
+            R = np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+                          [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+                          [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)]])
+            v = v - R.T @ self._wind
+        return float(v[2]), math.hypot(v[0], v[1])
+
+    @staticmethod
+    def induced_velocity(hover_induced: float, across: float, along: float) -> float:
+        """Momentum theory's induced velocity v_i (m/s), solving v_i sqrt(across^2 + (along + v_i)^2) =
+        hover_induced^2, by bisection (it has one root in forward flight and climbs; in a steep descent, the
+        first found)."""
+        target = hover_induced * hover_induced
+        lo, hi = 0.0, hover_induced + abs(along) + 1.0
+        while hi * math.hypot(across, along + hi) < target:
+            hi *= 2.0
+        for _ in range(50):
+            mid = (lo + hi) / 2.0
+            if mid * math.hypot(across, along + mid) > target:
+                hi = mid
+            else:
+                lo = mid
+        return (lo + hi) / 2.0
+
     def update(self, state: State, dt: float):
         """
-        Note: the state and dt variables are not used in this implementation, but left
-        to add support to other rotor models where the total thrust is dependent on
-        states such as vehicle linear velocity
+        Note: the state is used only by the inflow model (an inflow coefficient above 0).
 
         Args:
             state (State): The current state of the vehicle.
@@ -119,10 +183,20 @@ class QuadraticThrustCurve(ThrustCurve):
             self._velocity[i] += change
 
             # Set the force using a quadratic thrust curve
-            self._force[i] = self._rotor_constant[i] * np.power(self._velocity[i], 2)
+            quadratic = self._rotor_constant[i] * np.power(self._velocity[i], 2)
+            self._force[i] = quadratic
 
-            # Compute the rolling moment coefficient
-            rolling_moment += self._rolling_moment_coefficient[i] * np.power(self._velocity[i], 2.0) * self._rot_dir[i]
+            # The inflow model: more thrust with air across the rotor or up through it, less climbing
+            if self._inflow_coefficient[i] > 0.0 and quadratic > 0.0:
+                along, across = self._air_through(state, i)
+                area = math.pi * self._rotor_radius[i] ** 2
+                hover_induced = math.sqrt(quadratic / (2.0 * self._air_density * area))
+                induced = self.induced_velocity(hover_induced, across, along)
+                self._force[i] = max(0.0, quadratic - self._inflow_coefficient[i] * self._velocity[i] * (along + induced - hover_induced))
+
+            # Compute the rolling moment coefficient, scaled with the thrust
+            scale = self._force[i] / quadratic if quadratic > 0.0 else 1.0
+            rolling_moment += self._rolling_moment_coefficient[i] * np.power(self._velocity[i], 2.0) * self._rot_dir[i] * scale
 
             # Add the reaction torque of the rotor's change of velocity, which turns the body the same way as the
             # rotor's drag torque when the rotor speeds up
