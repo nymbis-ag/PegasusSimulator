@@ -6,11 +6,11 @@
 """
 __all__ = ["GPS"]
 
+from collections import deque
+
 import numpy as np
 from pegasus.simulator.logic.sensors import Sensor
 from pegasus.simulator.logic.sensors.geo_mag_utils import reprojection
-
-# TODO - Introduce delay on the GPS data
 
 class GPS(Sensor):
     """The class that implements a GPS sensor. This class inherits the base class Sensor.
@@ -37,12 +37,17 @@ class GPS(Sensor):
             >>>  "gps_z_noise_density": 4.0e-4,     # (m) / sqrt(hz)
             >>>  "gps_vxy_noise_density": 0.2,      # (m/s) / sqrt(hz)
             >>>  "gps_vz_noise_density": 0.4,       # (m/s) / sqrt(hz)
-            >>>  "update_rate": 1.0                 # Hz
+            >>>  "update_rate": 1.0,                # Hz
+            >>>  "delay": 0.0                       # (s)
             >>> }
 
             The position wanders by a bias on each axis: a first-order Gauss-Markov process (a random walk that drifts
             back towards 0) with a standard deviation and a correlation time, starting at 0. A standard deviation of 0
             (the default) gives none. Over a time t the bias changes by about stddev * sqrt(2 * (1 - exp(-t / tau))).
+
+            A real receiver's readings arrive late: each reading is handed on "delay" seconds of simulated time after
+            it was measured, in order. PX4 stamps a GPS reading when it arrives, so it sees it that late, as on the
+            aircraft (where SENS_GPS0_DELAY tells its estimator how late).
         """
 
         # Initialize the Super class "object" attributes
@@ -79,6 +84,13 @@ class GPS(Sensor):
         # An error set from outside (set_error), added in place of the bias; None for none
         self._error = None
 
+        # Readings waiting out the delay: (time measured, reading), oldest first, on a clock of the time passed
+        self._delay = config.get("delay", 0.0)  # (s)
+        if self._delay < 0.0:
+            raise ValueError("GPS delay must be 0 or more")
+        self._held = deque()
+        self._clock = 0.0
+
         # Save the current state measured by the GPS (and initialize at the origin)
         self._state = {
             "latitude": np.radians(self._origin_lat),
@@ -114,8 +126,27 @@ class GPS(Sensor):
         """
         return self._state
 
-    @Sensor.update_at_rate
     def update(self, state: np.ndarray, dt: float):
+        """Measure at the GPS's rate, and return the reading now due after the delay (the latest, if several are),
+        or None.
+
+        Args:
+            state (State): The current state of the vehicle.
+            dt (float): The time elapsed between the previous and current function calls (s).
+        """
+        reading = self._measure(state, dt)
+        if self._delay <= 0.0:
+            return reading
+        self._clock += dt
+        if reading is not None:
+            self._held.append((self._clock, reading))
+        due = None
+        while self._held and self._held[0][0] + self._delay <= self._clock + 1e-9:
+            due = self._held.popleft()[1]
+        return due
+
+    @Sensor.update_at_rate
+    def _measure(self, state: np.ndarray, dt: float):
         """Method that implements the logic of a gps. In this method we start by generating the GPS bias terms which are then
         added to the real position of the vehicle, expressed in ENU inertial frame. This position affected by noise
         is reprojected in order to obtain the corresponding latitude and longitude. Additionally, to the linear velocity, noise
