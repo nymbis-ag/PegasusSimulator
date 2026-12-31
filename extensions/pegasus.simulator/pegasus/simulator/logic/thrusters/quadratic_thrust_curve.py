@@ -123,6 +123,9 @@ class QuadraticThrustCurve(ThrustCurve):
         # The actual rolling moment that is generated on the body frame of the vehicle
         self._rolling_moment = 0.0
 
+        # Each rotor's advance ratio: the air's speed across its disc over its tip speed
+        self._advance_ratio = [0.0 for i in range(self._num_rotors)]
+
     def set_input_reference(self, input_reference):
         """
         Receives as input a list of target angular velocities of each rotor in rad/s
@@ -203,6 +206,13 @@ class QuadraticThrustCurve(ThrustCurve):
                 change = reference - self._velocity[i]
             self._velocity[i] += change
 
+            # The rotor's advance ratio (for others, e.g. the IMU's rotor vibration)
+            if self._velocity[i] > 0.0 and state is not None:
+                v = self._rotor_air_velocity(state, i)
+                self._advance_ratio[i] = math.hypot(v[0], v[1]) / (self._velocity[i] * self._rotor_radius[i])
+            else:
+                self._advance_ratio[i] = 0.0
+
             # Set the force using a quadratic thrust curve
             quadratic = self._rotor_constant[i] * np.power(self._velocity[i], 2)
             self._force[i] = quadratic
@@ -260,6 +270,16 @@ class QuadraticThrustCurve(ThrustCurve):
             list: A list of angular velocities (in rad/s) of each rotor (about its Z-axis) at any given time instant
         """
         return self._velocity
+
+    @property
+    def advance_ratio(self):
+        """Each rotor's advance ratio: the speed of the air across its disc (its velocity less the wind, at right
+        angles to the body's z axis) over its tip speed (rotor velocity times rotor_radius). 0 while it is still.
+
+        Returns:
+            list: one value per rotor
+        """
+        return self._advance_ratio
 
     @property
     def rolling_moment(self):

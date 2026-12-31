@@ -110,6 +110,16 @@ class Multirotor(Vehicle):
         """
         return list(self._thrusters.velocity)
 
+    @property
+    def rotor_advance_ratios(self) -> list:
+        """Each rotor's advance ratio, the air's speed across its disc over its tip speed, from the thrust curve
+        (0 for each rotor if the thrust curve doesn't give it).
+
+        Returns:
+            list: one value per rotor
+        """
+        return list(getattr(self._thrusters, "advance_ratio", [0.0] * len(self._thrusters.velocity)))
+
     def start(self):
         """Set up the articulation handle when simulation starts."""
         self._articulation = Articulation(paths=self._stage_prefix)

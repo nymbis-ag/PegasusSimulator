@@ -43,13 +43,16 @@ class IMU(Sensor):
             An optional "vibration" entry adds rotor vibration to the readings (not to the vehicle's motion): for
             each rotor, a tone at "harmonic" times its speed (the vehicle's rotor_velocities) on every axis, with
             a random phase on each, so rotors at slightly different speeds beat. A tone's peak is the amplitude
-            given times (rotor speed / "reference_speed")^2. Amplitudes are each rotor's, in the body FLU frame.
+            given times (rotor speed / "reference_speed")^2 times (1 + "advance_ratio_gain" mu), mu the rotor's
+            advance ratio (the vehicle's rotor_advance_ratios: the air across its disc over its tip speed; edgewise
+            flow loads the blades unevenly each revolution). Amplitudes are each rotor's, in the body FLU frame.
 
             >>> {"vibration": {
             >>>        "harmonic": 2,                 # tones per revolution
             >>>        "reference_speed": 118.5,      # rad/s
             >>>        "gyro": [0.016, 0.104, 0.019], # rad/s, peak
             >>>        "accel": [2.19, 1.23, 1.91],   # m/s^2, peak
+            >>>        "advance_ratio_gain": 0.0,     # optional, default 0
             >>>        "seed": None}}                 # optional, for repeatable phases
 
             An optional "position" puts the IMU away from the body origin: a vector in the body FLU frame, in
@@ -101,6 +104,7 @@ class IMU(Sensor):
                 "reference_speed": float(vibration_config["reference_speed"]),
                 "gyro": np.asarray(vibration_config.get("gyro", [0.0, 0.0, 0.0]), dtype=float),
                 "accel": np.asarray(vibration_config.get("accel", [0.0, 0.0, 0.0]), dtype=float),
+                "advance_ratio_gain": float(vibration_config.get("advance_ratio_gain", 0.0)),
             }
             self._vibration_random = np.random.default_rng(vibration_config.get("seed"))
         # Each rotor's angle times the harmonic, and its phases on each axis; made once the rotors are known
@@ -136,6 +140,9 @@ class IMU(Sensor):
         v = self._vibration
         self._vibration_angle = (self._vibration_angle + v["harmonic"] * speeds * dt) % (2.0 * np.pi)
         scale = (speeds / v["reference_speed"]) ** 2
+        if v["advance_ratio_gain"] != 0.0:
+            ratios = np.asarray(getattr(vehicle, "rotor_advance_ratios", None) or np.zeros(len(speeds)), dtype=float)
+            scale = scale * (1.0 + v["advance_ratio_gain"] * ratios)
         angle = self._vibration_angle[:, None]
         gyroscope = (scale[:, None] * v["gyro"] * np.sin(angle + self._vibration_gyro_phase)).sum(axis=0)
         accelerometer = (scale[:, None] * v["accel"] * np.sin(angle + self._vibration_accel_phase)).sum(axis=0)
