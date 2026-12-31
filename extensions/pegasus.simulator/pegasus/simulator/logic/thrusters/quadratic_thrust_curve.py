@@ -35,6 +35,7 @@ class QuadraticThrustCurve(ThrustCurve):
             >>>  "rotor_radius": [0.1, 0.1, 0.1, 0.1],                    # m
             >>>  "rotor_positions": None,                                 # m, FLU body frame
             >>>  "air_density": 1.225,                                    # kg/m^3
+            >>>  "wake_moment_coefficient": [0.0, 0.0, 0.0, 0.0],         # m
             >>> }
 
             With time constants above 0, each rotor's velocity follows its reference through a first-order
@@ -51,6 +52,15 @@ class QuadraticThrustCurve(ThrustCurve):
             less. The rolling moment scales with the thrust. The rotor's velocity is the body's plus the turning
             body's at rotor_positions (each rotor's position from the body frame's origin, FLU; None: the
             body's), less the wind (set_wind).
+
+            With a wake moment coefficient K_W above 0, each rotor also tilts the body away from the air crossing
+            it: a moment K_W T sin(chi) about the body's centre of mass, in the body's xy plane at right angles to
+            the air across the rotor, turning the body's z axis away from where that air comes from (forward
+            flight: nose up). T is the rotor's thrust and chi the skew of its wake, with sin(chi) = V_h /
+            sqrt(V_h^2 + v_h^2) (V_h and v_h as above, v_h at the thrust T). It is what a real multirotor's
+            rotor wakes do to it at speed (the downwind rotors in the upwind ones' wakes, and the uneven inflow
+            across each rotor), measured as a whole; it levels off once the air across the rotors passes their
+            induced velocity. The total is wake_moment.
         """
 
         # Get the total number of rotors to simulate
@@ -93,6 +103,11 @@ class QuadraticThrustCurve(ThrustCurve):
         assert self._rotor_positions is None or len(self._rotor_positions) == self._num_rotors
         self._air_density = config.get("air_density", 1.225)
 
+        # The rotor wake moment (0: none)
+        self._wake_moment_coefficient = config.get("wake_moment_coefficient", [0.0 for i in range(self._num_rotors)])
+        assert len(self._wake_moment_coefficient) == self._num_rotors
+        self._wake_moment = np.zeros(3)
+
         # The velocity of the air (wind), in the ENU inertial frame
         self._wind = np.array([0.0, 0.0, 0.0])
 
@@ -125,6 +140,11 @@ class QuadraticThrustCurve(ThrustCurve):
     def _air_through(self, state: State, i: int):
         """The air's velocity relative to rotor i along the body's z axis (positive as in a climb) and across
         it, in m/s."""
+        v = self._rotor_air_velocity(state, i)
+        return float(v[2]), math.hypot(v[0], v[1])
+
+    def _rotor_air_velocity(self, state: State, i: int):
+        """Rotor i's velocity through the air, in the body frame (FLU), m/s."""
         v = np.asarray(state.linear_body_velocity, dtype=float)
         if self._rotor_positions is not None:
             v = v + np.cross(np.asarray(state.angular_velocity, dtype=float), np.asarray(self._rotor_positions[i], dtype=float))
@@ -135,7 +155,7 @@ class QuadraticThrustCurve(ThrustCurve):
                           [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
                           [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)]])
             v = v - R.T @ self._wind
-        return float(v[2]), math.hypot(v[0], v[1])
+        return v
 
     @staticmethod
     def induced_velocity(hover_induced: float, across: float, along: float) -> float:
@@ -164,6 +184,7 @@ class QuadraticThrustCurve(ThrustCurve):
         """
 
         rolling_moment = 0.0
+        wake_moment = np.zeros(3)
 
         # Compute the actual force to apply to the rotors and the rolling moment contribution
         for i in range(self._num_rotors):
@@ -194,6 +215,18 @@ class QuadraticThrustCurve(ThrustCurve):
                 induced = self.induced_velocity(hover_induced, across, along)
                 self._force[i] = max(0.0, quadratic - self._inflow_coefficient[i] * self._velocity[i] * (along + induced - hover_induced))
 
+            # The rotor wake moment: tilting the body away from the air across the rotor, levelling off with the
+            # wake's skew
+            if self._wake_moment_coefficient[i] > 0.0 and self._force[i] > 0.0:
+                v = self._rotor_air_velocity(state, i)
+                across = math.hypot(v[0], v[1])
+                if across > 0.0:
+                    area = math.pi * self._rotor_radius[i] ** 2
+                    hover_induced = math.sqrt(self._force[i] / (2.0 * self._air_density * area))
+                    # (v x z) / |v across|: forward (+x) gives -y, nose up
+                    size = self._wake_moment_coefficient[i] * self._force[i] / math.hypot(across, hover_induced)
+                    wake_moment += size * np.array([v[1], -v[0], 0.0])
+
             # Compute the rolling moment coefficient, scaled with the thrust
             scale = self._force[i] / quadratic if quadratic > 0.0 else 1.0
             rolling_moment += self._rolling_moment_coefficient[i] * np.power(self._velocity[i], 2.0) * self._rot_dir[i] * scale
@@ -205,6 +238,7 @@ class QuadraticThrustCurve(ThrustCurve):
 
         # Update the rolling moment variable
         self._rolling_moment = rolling_moment
+        self._wake_moment = wake_moment
 
         # Return the forces and velocities on each rotor and total torque applied on the body frame
         return self._force, self._velocity, self._rolling_moment
@@ -235,6 +269,12 @@ class QuadraticThrustCurve(ThrustCurve):
             float: The total rolling moment to apply to the vehicle body frame (Torque about the Z-axis) in Nm
         """
         return self._rolling_moment
+
+    @property
+    def wake_moment(self):
+        """The moment of the rotors' wakes on the body (the wake moment coefficient's), [Mx, My, Mz] in N m,
+        FLU body frame."""
+        return self._wake_moment
 
     @property
     def rot_dir(self):

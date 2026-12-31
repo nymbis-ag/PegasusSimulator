@@ -59,6 +59,15 @@ class ThrustCurve:
         pass
 
     @property
+    def wake_moment(self):
+        """The moment the rotors' wakes make on the body frame of the vehicle, apart from the rolling moment
+
+        Returns:
+            list: [Mx, My, Mz] in Nm, FLU body frame; none in this base class
+        """
+        return [0.0, 0.0, 0.0]
+
+    @property
     def rot_dir(self):
         """The direction of rotation of each rotor of the vehicle
 

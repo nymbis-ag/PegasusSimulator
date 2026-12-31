@@ -151,8 +151,10 @@ class Multirotor(Vehicle):
             # Generate the rotating propeller visual effect
             self.handle_propeller_visual(i, forces_z[i])
 
-        # Apply the torque to the body frame of the vehicle that corresponds to the rolling moment
-        self.apply_torque([0.0, 0.0, rolling_moment], "/body")
+        # Apply the torque to the body frame of the vehicle that corresponds to the rolling moment, with the
+        # rotors' wake moment
+        wake = self._thrusters.wake_moment
+        self.apply_torque([wake[0], wake[1], rolling_moment + wake[2]], "/body")
 
         # Compute the total linear drag force to apply to the vehicle's body frame
         drag = self._drag.update(self._state, dt)
