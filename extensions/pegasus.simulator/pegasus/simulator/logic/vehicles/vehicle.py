@@ -107,6 +107,7 @@ class Vehicle:
 
         # Variable that will hold the current state of the vehicle
         self._state = State()
+        self._attitude_known = False  # whether self._state.attitude holds the body's pose of the last step
 
         # Register physics callbacks
         self._cb_state = SimulationManager.register_callback(self.update_state, SimulationEvent.PHYSICS_POST_STEP)
@@ -236,6 +237,7 @@ class Vehicle:
 
             # Create (or re-create) the rigid prim wrapper now that physics is ready
             self._body_rigid_prim = RigidPrim(paths=self._stage_prefix + "/body")
+            self._attitude_known = False
 
             # Initialize the sensors
             for sensor in self._sensors:
@@ -339,11 +341,10 @@ class Vehicle:
         pos = positions.numpy()[0]        # [x, y, z]
         quat_wxyz = orientations.numpy()[0]  # [qw, qx, qy, qz]
 
-        # Get the attitude via the USD rotation (more accurate for orientation)
-        prim = self._current_stage.GetPrimAtPath(self._stage_prefix + "/body")
-        rotation_quat = get_world_transform_xform(prim).GetQuaternion()
-        rotation_quat_real = rotation_quat.GetReal()
-        rotation_quat_img = rotation_quat.GetImaginary()
+        # The attitude from the physics engine's pose of the body, not the USD prim's transform, which lags it
+        # (Isaac writes USD once a rendered frame, up to a few physics steps late)
+        attitude = np.array([quat_wxyz[1], quat_wxyz[2], quat_wxyz[3], quat_wxyz[0]], dtype=np.float64)
+        attitude /= np.linalg.norm(attitude)
 
         # Get the linear and angular velocities
         # get_velocities() returns (linear wp.array Nx3, angular wp.array Nx3) both in world frame
@@ -362,10 +363,17 @@ class Vehicle:
         # Update the state variable X = [x,y,z]
         self._state.position = np.array(pos)
 
+        # The turn over the last step, from the change of the body's pose (what a gyro measures). PhysX's reported
+        # angular velocity of an articulation link can differ from the change of its pose while the articulation's
+        # joints carry a steady load (a flexible frame's springs), which a gyro reading it would show as a bias.
+        previous = self._state.attitude
+        turned = None
+        if dt > 0.0 and self._attitude_known:
+            turned = (Rotation.from_quat(previous).inv() * Rotation.from_quat(attitude)).as_rotvec() / dt
+        self._attitude_known = True
+
         # Get the quaternion in the [qx, qy, qz, qw] standard
-        self._state.attitude = np.array(
-            [rotation_quat_img[0], rotation_quat_img[1], rotation_quat_img[2], rotation_quat_real]
-        )
+        self._state.attitude = attitude
 
         # Express the velocity of the vehicle in the inertial frame X_dot = [x_dot, y_dot, z_dot]
         self._state.linear_velocity = np.array(linear_vel)
@@ -375,8 +383,9 @@ class Vehicle:
             Rotation.from_quat(self._state.attitude).inv().apply(self._state.linear_velocity)
         )
 
-        # omega = [p, q, r] expressed in body frame
-        self._state.angular_velocity = Rotation.from_quat(self._state.attitude).inv().apply(np.array(ang_vel_world))
+        # omega = [p, q, r] expressed in body frame: the turn over the last step once there is one, else PhysX's
+        self._state.angular_velocity = turned if turned is not None else \
+            Rotation.from_quat(self._state.attitude).inv().apply(np.array(ang_vel_world))
 
         # The acceleration of the vehicle expressed in the inertial frame
         self._state.linear_acceleration = linear_acceleration

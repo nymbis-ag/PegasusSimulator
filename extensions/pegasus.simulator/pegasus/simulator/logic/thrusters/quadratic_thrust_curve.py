@@ -122,6 +122,8 @@ class QuadraticThrustCurve(ThrustCurve):
 
         # The actual rolling moment that is generated on the body frame of the vehicle
         self._rolling_moment = 0.0
+        self._rolling_moments = [0.0 for i in range(self._num_rotors)]
+        self._wake_moments = [np.zeros(3) for i in range(self._num_rotors)]
 
         # Each rotor's advance ratio: the air's speed across its disc over its tip speed
         self._advance_ratio = [0.0 for i in range(self._num_rotors)]
@@ -187,7 +189,9 @@ class QuadraticThrustCurve(ThrustCurve):
         """
 
         rolling_moment = 0.0
+        rolling_moments = [0.0 for i in range(self._num_rotors)]
         wake_moment = np.zeros(3)
+        wake_moments = [np.zeros(3) for i in range(self._num_rotors)]
 
         # Compute the actual force to apply to the rotors and the rolling moment contribution
         for i in range(self._num_rotors):
@@ -235,20 +239,25 @@ class QuadraticThrustCurve(ThrustCurve):
                     hover_induced = math.sqrt(self._force[i] / (2.0 * self._air_density * area))
                     # (v x z) / |v across|: forward (+x) gives -y, nose up
                     size = self._wake_moment_coefficient[i] * self._force[i] / math.hypot(across, hover_induced)
-                    wake_moment += size * np.array([v[1], -v[0], 0.0])
+                    wake_moments[i] = size * np.array([v[1], -v[0], 0.0])
+                    wake_moment += wake_moments[i]
 
             # Compute the rolling moment coefficient, scaled with the thrust
             scale = self._force[i] / quadratic if quadratic > 0.0 else 1.0
-            rolling_moment += self._rolling_moment_coefficient[i] * np.power(self._velocity[i], 2.0) * self._rot_dir[i] * scale
+            moment = self._rolling_moment_coefficient[i] * np.power(self._velocity[i], 2.0) * self._rot_dir[i] * scale
 
             # Add the reaction torque of the rotor's change of velocity, which turns the body the same way as the
             # rotor's drag torque when the rotor speeds up
             if self._rotor_inertia[i] > 0.0 and dt > 0.0:
-                rolling_moment += self._rotor_inertia[i] * change / dt * self._rot_dir[i]
+                moment += self._rotor_inertia[i] * change / dt * self._rot_dir[i]
+            rolling_moments[i] = moment
+            rolling_moment += moment
 
         # Update the rolling moment variable
         self._rolling_moment = rolling_moment
+        self._rolling_moments = rolling_moments
         self._wake_moment = wake_moment
+        self._wake_moments = wake_moments
 
         # Return the forces and velocities on each rotor and total torque applied on the body frame
         return self._force, self._velocity, self._rolling_moment
@@ -282,6 +291,16 @@ class QuadraticThrustCurve(ThrustCurve):
         return self._advance_ratio
 
     @property
+    def rolling_moments(self):
+        """Each rotor's share of the rolling moment (its drag torque and the reaction to its change of speed), about
+        the body's Z-axis, in Nm; they add up to rolling_moment.
+
+        Returns:
+            list: one value per rotor
+        """
+        return self._rolling_moments
+
+    @property
     def rolling_moment(self):
         """The total rolling moment being generated on the body frame of the vehicle by the rotating propellers
 
@@ -289,6 +308,16 @@ class QuadraticThrustCurve(ThrustCurve):
             float: The total rolling moment to apply to the vehicle body frame (Torque about the Z-axis) in Nm
         """
         return self._rolling_moment
+
+    @property
+    def wake_moments(self):
+        """Each rotor's share of the wake moment, in Nm in the body frame; they add up to wake_moment. It acts where
+        its rotor is held: on the body, or on an arm of a flexible frame.
+
+        Returns:
+            list: one 3-vector per rotor
+        """
+        return self._wake_moments
 
     @property
     def wake_moment(self):

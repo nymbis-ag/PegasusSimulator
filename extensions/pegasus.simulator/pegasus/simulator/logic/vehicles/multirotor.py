@@ -6,7 +6,7 @@
 """
 
 import numpy as np
-from pxr import UsdGeom
+from pxr import Usd, UsdGeom, UsdPhysics
 
 import omni.usd
 from isaacsim.core.experimental.prims import Articulation
@@ -100,6 +100,9 @@ class Multirotor(Vehicle):
         self._articulation: Articulation | None = None
         # Cache DOF indices for rotor joints keyed by rotor number
         self._rotor_dof_indices: dict[int, int] = {}
+        self._propeller_velocities: dict[int, float] = {}
+        # The body each rotor's joint hangs from, keyed by rotor number (see _rotor_parent)
+        self._rotor_parents: dict[int, str] = {}
 
     @property
     def rotor_velocities(self) -> list:
@@ -124,11 +127,13 @@ class Multirotor(Vehicle):
         """Set up the articulation handle when simulation starts."""
         self._articulation = Articulation(paths=self._stage_prefix)
         self._rotor_dof_indices = {}
+        self._rotor_parents = {}
 
     def stop(self):
         """Release the articulation handle when simulation stops."""
         self._articulation = None
         self._rotor_dof_indices = {}
+        self._rotor_parents = {}
 
     def update(self, dt: float, context=None):
         """
@@ -160,11 +165,25 @@ class Multirotor(Vehicle):
 
             # Generate the rotating propeller visual effect
             self.handle_propeller_visual(i, forces_z[i])
+        self._write_propeller_velocities()
 
-        # Apply the torque to the body frame of the vehicle that corresponds to the rolling moment, with the
-        # rotors' wake moment
+        # Apply each rotor's rolling moment (its drag torque) and its share of the wake moment to the body its rotor
+        # joint hangs from: the vehicle's body, or an arm on a flexible frame, where they act.
         wake = self._thrusters.wake_moment
-        self.apply_torque([wake[0], wake[1], rolling_moment + wake[2]], "/body")
+        moments = getattr(self._thrusters, "rolling_moments", None)
+        wakes = getattr(self._thrusters, "wake_moments", None)
+        if moments is None:
+            self.apply_torque([wake[0], wake[1], rolling_moment + wake[2]], "/body")
+        else:
+            on_body = np.zeros(3) if wakes is not None else np.array(wake, dtype=float)
+            for i, moment in enumerate(moments):
+                torque = np.array([0.0, 0.0, moment]) + (wakes[i] if wakes is not None else 0.0)
+                parent = self._rotor_parent(i)
+                if parent == "/body":
+                    on_body += torque
+                else:
+                    self.apply_torque(list(torque), parent)
+            self.apply_torque(list(on_body), "/body")
 
         # Compute the total linear drag force to apply to the vehicle's body frame
         drag = self._drag.update(self._state, dt)
@@ -173,6 +192,26 @@ class Multirotor(Vehicle):
         # Call the update methods in all backends
         for backend in self._backends:
             backend.update(dt)
+
+    def _rotor_parent(self, rotor_number: int) -> str:
+        """The body rotor `rotor_number`'s joint hangs from (its physics:body0), as a sub-path of the vehicle, e.g.
+        "/body" or "/arm_front_right"; "/body" if the rotor has no joint, or the joint's parent is outside the
+        vehicle. Looked up once per run."""
+        parent = self._rotor_parents.get(rotor_number)
+        if parent is None:
+            parent = "/body"
+            stage = omni.usd.get_context().get_stage()
+            rotor = stage.GetPrimAtPath(self._stage_prefix + "/rotor" + str(rotor_number))
+            for prim in Usd.PrimRange(rotor) if rotor.IsValid() else []:
+                joint = UsdPhysics.Joint(prim)
+                if not joint:
+                    continue
+                targets = joint.GetBody0Rel().GetTargets()
+                if targets and str(targets[0]).startswith(self._stage_prefix + "/"):
+                    parent = str(targets[0])[len(self._stage_prefix):]
+                break
+            self._rotor_parents[rotor_number] = parent
+        return parent
 
     def _get_rotor_dof_index(self, rotor_number: int) -> int | None:
         """Return the cached DOF index for the given rotor joint, computing it on first use."""
@@ -193,8 +232,8 @@ class Multirotor(Vehicle):
 
     def handle_propeller_visual(self, rotor_number: int, force: float):
         """
-        Auxiliar method used to set the joint velocity of each rotor (for animation purposes) based on the
-        amount of force being applied on each joint.
+        Auxiliar method used to choose the joint velocity of each rotor (for animation purposes) based on the
+        amount of force being applied on each joint. _write_propeller_velocities writes them, once a step.
 
         Args:
             rotor_number (int): The number of the rotor to generate the rotation animation.
@@ -221,7 +260,23 @@ class Multirotor(Vehicle):
         else:
             velocity = 0.0
 
-        self._articulation.set_dof_velocities([[velocity]], dof_indices=[dof_idx])
+        self._propeller_velocities[dof_idx] = velocity
+
+    def _write_propeller_velocities(self):
+        """Set the propellers' joint velocity targets chosen this step, for their joints' velocity drives to follow.
+
+        Targets, not Articulation.set_dof_velocities: that writes every joint's velocity back (and sets every
+        joint's velocity target to it), which on a vehicle with other joints, such as a flexible frame's springs,
+        overwrites their state each step and leaves the links' velocities inconsistent with their poses. A rotor
+        joint needs a velocity drive (damping) for its propeller to spin.
+        """
+        if not self._propeller_velocities or self._articulation is None \
+                or not self._articulation.is_physics_tensor_entity_valid():
+            return
+        dofs = list(self._propeller_velocities)
+        velocities = np.array([[self._propeller_velocities[i] for i in dofs]], dtype=np.float32)
+        self._articulation.set_dof_velocity_targets(velocities, dof_indices=dofs)
+        self._propeller_velocities = {}
 
     def force_and_torques_to_velocities(self, force: float, torque: np.ndarray):
         """
