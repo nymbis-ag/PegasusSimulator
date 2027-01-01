@@ -148,11 +148,24 @@ class QuadraticThrustCurve(ThrustCurve):
         v = self._rotor_air_velocity(state, i)
         return float(v[2]), math.hypot(v[0], v[1])
 
+    def set_rotor_velocities(self, velocities):
+        """Set each rotor's own velocity over the ground, in the body frame (FLU), m/s: one [vx, vy, vz] per rotor,
+        e.g. of its link on a flexible frame, whose arms move against the body. None (the default) works them out from
+        the body's velocity and turning, and the rotors' positions, as on a rigid frame.
+
+        Args:
+            velocities (list | None): one 3-vector per rotor, or None
+        """
+        self._rotor_body_velocities = None if velocities is None else [np.asarray(v, dtype=float) for v in velocities]
+
     def _rotor_air_velocity(self, state: State, i: int):
         """Rotor i's velocity through the air, in the body frame (FLU), m/s."""
-        v = np.asarray(state.linear_body_velocity, dtype=float)
-        if self._rotor_positions is not None:
-            v = v + np.cross(np.asarray(state.angular_velocity, dtype=float), np.asarray(self._rotor_positions[i], dtype=float))
+        if getattr(self, "_rotor_body_velocities", None) is not None:
+            v = self._rotor_body_velocities[i]
+        else:
+            v = np.asarray(state.linear_body_velocity, dtype=float)
+            if self._rotor_positions is not None:
+                v = v + np.cross(np.asarray(state.angular_velocity, dtype=float), np.asarray(self._rotor_positions[i], dtype=float))
         if np.any(self._wind):
             # The wind (ENU) into the body frame (FLU): R^T w, R from the attitude [qx, qy, qz, qw]
             x, y, z, w = state.attitude

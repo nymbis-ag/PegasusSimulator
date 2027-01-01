@@ -28,6 +28,10 @@ from pegasus.simulator.logic.interface.pegasus_interface import PegasusInterface
 from pegasus.simulator.logic.vehicle_manager import VehicleManager
 
 
+# How long the drift of PhysX's angular velocity from the turn of the body's pose is averaged over (s)
+GYRO_DRIFT_TIME = 0.1
+
+
 def get_world_transform_xform(prim: Usd.Prim):
     """
     Get the local transformation of a prim using omni.usd.get_world_transform_matrix().
@@ -108,6 +112,7 @@ class Vehicle:
         # Variable that will hold the current state of the vehicle
         self._state = State()
         self._attitude_known = False  # whether self._state.attitude holds the body's pose of the last step
+        self._gyro_drift = np.zeros(3)  # PhysX's angular velocity's drift from the pose's turn, body frame (rad/s)
 
         # Register physics callbacks
         self._cb_state = SimulationManager.register_callback(self.update_state, SimulationEvent.PHYSICS_POST_STEP)
@@ -363,13 +368,18 @@ class Vehicle:
         # Update the state variable X = [x,y,z]
         self._state.position = np.array(pos)
 
-        # The turn over the last step, from the change of the body's pose (what a gyro measures). PhysX's reported
-        # angular velocity of an articulation link can differ from the change of its pose while the articulation's
-        # joints carry a steady load (a flexible frame's springs), which a gyro reading it would show as a bias.
-        previous = self._state.attitude
-        turned = None
+        # The angular velocity a gyro reads: PhysX's, plus a slow correction towards the turn of the body's pose.
+        # PhysX's reported angular velocity of an articulation link can drift from the change of its pose while the
+        # articulation's joints carry a steady load (a flexible frame's springs), which a gyro reading it would show
+        # as a bias; the change of the pose over a step is free of that, but is the step's average, half a step late,
+        # which at a flexible frame's modes (20-30 Hz) adds a lag a real gyro doesn't have. So the gyro follows PhysX's
+        # velocity, and the drift is taken out over GYRO_DRIFT_TIME.
+        reported = Rotation.from_quat(attitude).inv().apply(ang_vel_world)
         if dt > 0.0 and self._attitude_known:
-            turned = (Rotation.from_quat(previous).inv() * Rotation.from_quat(attitude)).as_rotvec() / dt
+            turned = (Rotation.from_quat(self._state.attitude).inv() * Rotation.from_quat(attitude)).as_rotvec() / dt
+            self._gyro_drift += (turned - reported - self._gyro_drift) * min(1.0, dt / GYRO_DRIFT_TIME)
+        else:
+            self._gyro_drift = np.zeros(3)
         self._attitude_known = True
 
         # Get the quaternion in the [qx, qy, qz, qw] standard
@@ -383,9 +393,8 @@ class Vehicle:
             Rotation.from_quat(self._state.attitude).inv().apply(self._state.linear_velocity)
         )
 
-        # omega = [p, q, r] expressed in body frame: the turn over the last step once there is one, else PhysX's
-        self._state.angular_velocity = turned if turned is not None else \
-            Rotation.from_quat(self._state.attitude).inv().apply(np.array(ang_vel_world))
+        # omega = [p, q, r] expressed in body frame
+        self._state.angular_velocity = reported + self._gyro_drift
 
         # The acceleration of the vehicle expressed in the inertial frame
         self._state.linear_acceleration = linear_acceleration

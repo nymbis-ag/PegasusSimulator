@@ -9,7 +9,8 @@ import numpy as np
 from pxr import Usd, UsdGeom, UsdPhysics
 
 import omni.usd
-from isaacsim.core.experimental.prims import Articulation
+from isaacsim.core.experimental.prims import Articulation, RigidPrim
+from scipy.spatial.transform import Rotation
 
 # The vehicle interface
 from pegasus.simulator.logic.vehicles.vehicle import Vehicle
@@ -103,6 +104,8 @@ class Multirotor(Vehicle):
         self._propeller_velocities: dict[int, float] = {}
         # The body each rotor's joint hangs from, keyed by rotor number (see _rotor_parent)
         self._rotor_parents: dict[int, str] = {}
+        # The rotors' links, read for their own velocities when they hang from something other than the body
+        self._rotor_links: RigidPrim | None = None
 
     @property
     def rotor_velocities(self) -> list:
@@ -128,12 +131,14 @@ class Multirotor(Vehicle):
         self._articulation = Articulation(paths=self._stage_prefix)
         self._rotor_dof_indices = {}
         self._rotor_parents = {}
+        self._rotor_links = None
 
     def stop(self):
         """Release the articulation handle when simulation stops."""
         self._articulation = None
         self._rotor_dof_indices = {}
         self._rotor_parents = {}
+        self._rotor_links = None
 
     def update(self, dt: float, context=None):
         """
@@ -153,6 +158,9 @@ class Multirotor(Vehicle):
 
         # Input the desired rotor velocities in the thruster model
         self._thrusters.set_input_reference(desired_rotor_velocities)
+
+        # On a flexible frame, each rotor's own velocity (its arm moves against the body), for the air through it
+        self._give_rotor_velocities()
 
         # Get the desired forces to apply to the vehicle
         forces_z, _, rolling_moment = self._thrusters.update(self._state, dt)
@@ -192,6 +200,23 @@ class Multirotor(Vehicle):
         # Call the update methods in all backends
         for backend in self._backends:
             backend.update(dt)
+
+    def _give_rotor_velocities(self):
+        """Give the thrust curve each rotor link's own velocity (body frame), if any rotor hangs from something other
+        than the body (a flexible frame's arm) and the thrust curve takes it; otherwise it works them out from the
+        body's motion. Reading each rotor's own motion keeps one part of the frame's motion (the body's twisting) out
+        of the air through rotors held by another."""
+        num = self._thrusters._num_rotors
+        if not hasattr(self._thrusters, "set_rotor_velocities"):
+            return
+        if all(self._rotor_parent(i) == "/body" for i in range(num)):
+            self._thrusters.set_rotor_velocities(None)
+            return
+        if self._rotor_links is None:
+            self._rotor_links = RigidPrim(paths=[self._stage_prefix + "/rotor" + str(i) for i in range(num)])
+        linear, _ = self._rotor_links.get_velocities()
+        world = linear.numpy().astype(np.float64)
+        self._thrusters.set_rotor_velocities(list(Rotation.from_quat(self._state.attitude).inv().apply(world)))
 
     def _rotor_parent(self, rotor_number: int) -> str:
         """The body rotor `rotor_number`'s joint hangs from (its physics:body0), as a sub-path of the vehicle, e.g.
